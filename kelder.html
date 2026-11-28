@@ -222,6 +222,23 @@ async function createCabinets(names) {
 function cabinetOrder() {
   return window.CABINETS.map(c => c.name);
 }
+// Kastbeheer (alleen beheerders; schrijft altijd op het eigen account)
+async function cabinetCall(method, url, body, fallbackMsg) {
+  const r = await fetchJSON(url, { method, body: body ? JSON.stringify(body) : undefined });
+  if (!r.ok) { const e = new Error(r.data.message || fallbackMsg); e.status = r.status; e.data = r.data; throw e; }
+  window.CABINETS = r.data.cabinets || window.CABINETS;
+  return window.CABINETS;
+}
+async function renameCabinet(id, name) {
+  await cabinetCall('PATCH', '/api/cabinets', { id, name }, 'Hernoemen mislukt');
+  await loadWines();            // wijnen dragen de kastnaam mee
+}
+async function reorderCabinets(ids) { return cabinetCall('PATCH', '/api/cabinets', { order: ids }, 'Verplaatsen mislukt'); }
+async function addCabinet(name) { return cabinetCall('POST', '/api/cabinets', { names: [name] }, 'Toevoegen mislukt'); }
+async function deleteCabinet(id, moveTo) {
+  await cabinetCall('DELETE', '/api/cabinets?id=' + encodeURIComponent(id) + '&moveTo=' + encodeURIComponent(moveTo || ''), null, 'Verwijderen mislukt');
+  await loadWines();
+}
 
 // Superadmin: andermans kelder read-only bekijken (schrijfacties blijven altijd op eigen account)
 async function switchOwner(ownerId) {
@@ -256,7 +273,7 @@ async function deleteWineApi(rowNumber) {
 window.IS_ADMIN = false;
 window.IS_SUPERADMIN = false;
 window.VIEW_OWNER = null;
-Object.assign(window, { TYPE, fmtEur, hostOf, adaptWine, kastShort, kastLong, placementsOf, loadWines, loadCabinets, createCabinets, cabinetOrder, switchOwner, patchWine, addWineApi, deleteWineApi, fetchJSON });
+Object.assign(window, { TYPE, fmtEur, hostOf, adaptWine, kastShort, kastLong, placementsOf, renameCabinet, reorderCabinets, addCabinet, deleteCabinet, loadWines, loadCabinets, createCabinets, cabinetOrder, switchOwner, patchWine, addWineApi, deleteWineApi, fetchJSON });
   </script>
 
   <!-- ───────────────────────── icons ───────────────────────── -->
@@ -642,6 +659,87 @@ window.TabBar = TabBar;
   <script type="text/babel">
 const { useState: useSt } = React;
 
+// Flessen van de ene kast naar de andere verplaatsen (totaal blijft gelijk)
+function MoveBottles({ w, pl, onMoved }) {
+  const [open, setOpen] = useSt(false);
+  const sources = pl.filter(p => p.aantal > 0);
+  const allNames = Array.from(new Set([...(window.CABINETS || []).map(c => c.name), 'Niet ingedeeld', ...pl.map(p => p.kast)]));
+  const [from, setFrom] = useSt('');
+  const [to, setTo] = useSt('');
+  const [cnt, setCnt] = useSt(1);
+  const [busy, setBusy] = useSt(false);
+  const [err, setErr] = useSt('');
+  if (allNames.length < 2) return null;
+
+  const src = sources.find(p => p.kast === from) || sources[0];
+  const dests = allNames.filter(k => k !== (src && src.kast));
+  const dest = dests.includes(to) ? to : dests[0];
+  const max = src ? src.aantal : 0;
+  const n = Math.min(Math.max(1, cnt), max || 1);
+
+  const start = () => { setFrom(sources[0] ? sources[0].kast : ''); setTo(''); setCnt(1); setErr(''); setOpen(true); };
+  const run = async () => {
+    if (busy || !src || !dest) return;
+    setBusy(true); setErr('');
+    const next = pl.map(p => ({ ...p }));
+    next.find(p => p.kast === src.kast).aantal -= n;
+    const t = next.find(p => p.kast === dest);
+    if (t) t.aantal += n; else next.push({ kast: dest, aantal: n });
+    const keep = next.filter(p => p.aantal > 0);
+    try {
+      await window.patchWine({ rowNumber: w.rowNumber, placements: keep.map(p => ({ cabinet: p.kast === 'Niet ingedeeld' ? '' : p.kast, qty: p.aantal })) });
+      w.plaatsingen = keep.map(p => ({ ...p }));
+      onMoved(keep);
+      if (window.__refresh) window.__refresh();
+      setOpen(false);
+    } catch (e) { setErr(e.message || 'Verplaatsen mislukt'); }
+    setBusy(false);
+  };
+  const sel = (value, onChange, options) => (
+    <label style={{ flex: 1, minWidth: 0, position: 'relative', display: 'flex', alignItems: 'center' }}>
+      <select value={value} onChange={e => onChange(e.target.value)} style={{ appearance: 'none', WebkitAppearance: 'none', width: '100%', border: 'none', borderRadius: 10, background: 'var(--fill)', outline: 'none', cursor: 'pointer', fontSize: 15, fontWeight: 590, color: 'var(--ink)', fontFamily: 'inherit', padding: '9px 26px 9px 12px', textOverflow: 'ellipsis' }}>
+        {options.map(o => <option key={o.k} value={o.k}>{o.l}</option>)}
+      </select>
+      <window.IcChevDown size={14} style={{ position: 'absolute', right: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+    </label>
+  );
+  const round = (icon, on, primary, off) => (
+    <button type="button" onClick={on} disabled={off} className="tap" style={{ width: 32, height: 32, borderRadius: 999, border: 'none', cursor: off ? 'default' : 'pointer', opacity: off ? 0.4 : 1, background: primary ? 'var(--brand)' : 'var(--fill)', color: primary ? '#fff' : 'var(--muted)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{icon}</button>
+  );
+
+  if (!open) {
+    return (
+      <button type="button" onClick={start} className="tap" style={{ marginTop: 14, padding: '9px 14px', borderRadius: 999, border: 'none', cursor: 'pointer', background: 'var(--brand-pale)', color: 'var(--brand)', fontFamily: 'inherit', fontSize: 14, fontWeight: 590 }}>Verplaats flessen</button>
+    );
+  }
+  return (
+    <div style={{ marginTop: 14, padding: 14, borderRadius: 13, background: 'var(--fill)' }}>
+      <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: 0.4, textTransform: 'uppercase', color: 'var(--faint)', marginBottom: 10 }}>Verplaats flessen</div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span style={{ width: 38, fontSize: 13.5, color: 'var(--muted)' }}>Van</span>
+        {sel(src ? src.kast : '', v => { setFrom(v); setCnt(1); }, sources.map(p => ({ k: p.kast, l: p.kast + ' (' + p.aantal + ')' })))}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
+        <span style={{ width: 38, fontSize: 13.5, color: 'var(--muted)' }}>Naar</span>
+        {sel(dest || '', setTo, dests.map(k => ({ k, l: k })))}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 12 }}>
+        <span style={{ fontSize: 13.5, color: 'var(--muted)' }}>Aantal flessen</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {round(<window.IcMinus size={15} />, () => setCnt(n - 1), false, n <= 1)}
+          <span style={{ fontSize: 19, fontWeight: 660, minWidth: 22, textAlign: 'center', color: 'var(--ink)' }}>{n}</span>
+          {round(<window.IcPlus size={15} />, () => setCnt(n + 1), true, n >= max)}
+        </div>
+      </div>
+      {err && <div style={{ marginTop: 10, fontSize: 13, color: 'var(--red)' }}>{err}</div>}
+      <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+        <button type="button" onClick={() => setOpen(false)} className="tap" style={{ flex: 1, padding: '11px', borderRadius: 11, border: 'none', cursor: 'pointer', background: 'var(--surface)', color: 'var(--muted)', fontFamily: 'inherit', fontSize: 15, fontWeight: 590 }}>Annuleer</button>
+        <button type="button" onClick={run} disabled={busy || !dest} className="tap" style={{ flex: 1.4, padding: '11px', borderRadius: 11, border: 'none', cursor: 'pointer', background: 'var(--brand)', color: '#fff', fontFamily: 'inherit', fontSize: 15, fontWeight: 600, opacity: busy ? 0.6 : 1 }}>{busy ? 'Bezig…' : 'Verplaats ' + n + (n === 1 ? ' fles' : ' flessen')}</button>
+      </div>
+    </div>
+  );
+}
+
 function StockCard({ w, onSuppliers }) {
   const admin = window.IS_ADMIN;
   const [n, setN] = useSt(w.aantal);
@@ -719,6 +817,8 @@ function StockCard({ w, onSuppliers }) {
             ))}
           </div>
         )}
+
+        {admin && !out && <MoveBottles w={w} pl={pl} onMoved={(next) => { setPl(next); setN(next.reduce((a, p) => a + p.aantal, 0)); }} />}
 
         {!out && (
           <div style={{ display: 'flex', marginTop: 16, paddingTop: 16, borderTop: '0.5px solid var(--sep)' }}>
@@ -2288,6 +2388,109 @@ function UserManagement({ me }) {
   );
 }
 
+// Wijnkasten beheren: hernoemen, volgorde, toevoegen, verwijderen (met flessen verplaatsen)
+function CabinetManager() {
+  const [, bump] = useAcctState(0);
+  const [editId, setEditId] = useAcctState(null);
+  const [draft, setDraft] = useAcctState('');
+  const [adding, setAdding] = useAcctState(false);
+  const [newName, setNewName] = useAcctState('');
+  const [delId, setDelId] = useAcctState(null);
+  const [moveTo, setMoveTo] = useAcctState('');
+  const [busy, setBusy] = useAcctState(false);
+  const [err, setErr] = useAcctState('');
+  const cabs = window.CABINETS || [];
+  const usage = (name) => {
+    let wines = 0, bottles = 0;
+    window.WINES.forEach(w => { const n = window.placementsOf(w).filter(p => p.kast === name).reduce((a, p) => a + p.aantal, 0); if (n) { wines++; bottles += n; } });
+    return { wines, bottles };
+  };
+  const done = () => { bump(x => x + 1); if (window.__refresh) window.__refresh(); };
+  const run = async (fn) => {
+    if (busy) return false;
+    setBusy(true); setErr('');
+    try { await fn(); done(); setBusy(false); return true; }
+    catch (e) { setErr(e.message || 'Mislukt'); setBusy(false); return false; }
+  };
+  const move = (i, d) => {
+    const ids = cabs.map(c => c.id);
+    const j = i + d; if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    run(() => window.reorderCabinets(ids));
+  };
+  const save = async (c) => { if (await run(() => window.renameCabinet(c.id, draft))) setEditId(null); };
+  const add = async () => { if (await run(() => window.addCabinet(newName))) { setNewName(''); setAdding(false); } };
+  const remove = async (c) => { if (await run(() => window.deleteCabinet(c.id, moveTo))) setDelId(null); };
+  const iconBtn = (label, on, off, child, color) => (
+    <button type="button" aria-label={label} onClick={on} disabled={off || busy} className="tap" style={{ width: 30, height: 34, border: 'none', background: 'none', cursor: off ? 'default' : 'pointer', opacity: off ? 0.25 : 1, color: color || 'var(--muted)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'inherit', fontSize: 15 }}>{child}</button>
+  );
+  const input = { flex: 1, minWidth: 0, border: 'none', borderBottom: '1px solid var(--brand)', background: 'none', outline: 'none', fontSize: 15.5, color: 'var(--ink)', fontFamily: 'inherit', padding: '6px 0' };
+
+  return (
+    <window.LabeledSection label="Wijnkasten">
+      <div className="add-group">
+        {cabs.map((c, i) => {
+          const u = usage(c.name);
+          const open = delId === c.id;
+          return (
+            <div key={c.id} style={{ borderTop: i ? '0.5px solid var(--sep)' : 'none' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 10px 8px 16px', minHeight: 50 }}>
+                {editId === c.id ? (
+                  <React.Fragment>
+                    <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') save(c); if (e.key === 'Escape') setEditId(null); }} style={input} />
+                    {iconBtn('Opslaan', () => save(c), !draft.trim(), '✓', 'var(--brand)')}
+                    {iconBtn('Annuleer', () => setEditId(null), false, '✕')}
+                  </React.Fragment>
+                ) : (
+                  <React.Fragment>
+                    <button type="button" onClick={() => { setEditId(c.id); setDraft(c.name); setErr(''); setDelId(null); }} className="tap" style={{ flex: 1, minWidth: 0, textAlign: 'left', border: 'none', background: 'none', cursor: 'pointer', fontFamily: 'inherit', padding: 0 }}>
+                      <span style={{ display: 'block', fontSize: 15.5, color: 'var(--ink)', fontWeight: 560, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.name}</span>
+                      <span style={{ display: 'block', fontSize: 12.5, color: 'var(--muted)', marginTop: 1 }}>{u.bottles} {u.bottles === 1 ? 'fles' : 'flessen'} · tik om te hernoemen</span>
+                    </button>
+                    {iconBtn('Omhoog', () => move(i, -1), i === 0, '↑')}
+                    {iconBtn('Omlaag', () => move(i, 1), i === cabs.length - 1, '↓')}
+                    {iconBtn('Verwijderen', () => { setDelId(open ? null : c.id); setMoveTo(''); setErr(''); setEditId(null); }, false, <window.IcTrash size={17} />, 'var(--red)')}
+                  </React.Fragment>
+                )}
+              </div>
+              {open && (
+                <div style={{ padding: '2px 16px 14px' }}>
+                  {u.bottles > 0 ? (
+                    <React.Fragment>
+                      <div style={{ fontSize: 13.5, color: 'var(--muted)', lineHeight: 1.45 }}>Er {u.bottles === 1 ? 'ligt' : 'liggen'} nog {u.bottles} {u.bottles === 1 ? 'fles' : 'flessen'} ({u.wines} {u.wines === 1 ? 'wijn' : 'wijnen'}) in deze kast. Waar moeten die naartoe?</div>
+                      <select value={moveTo} onChange={e => setMoveTo(e.target.value)} style={{ marginTop: 10, width: '100%', border: 'none', borderRadius: 10, background: 'var(--fill)', fontSize: 15, fontWeight: 590, color: 'var(--ink)', fontFamily: 'inherit', padding: '10px 12px' }}>
+                        <option value="">Niet ingedeeld</option>
+                        {cabs.filter(x => x.id !== c.id).map(x => <option key={x.id} value={x.name}>{x.name}</option>)}
+                      </select>
+                    </React.Fragment>
+                  ) : (
+                    <div style={{ fontSize: 13.5, color: 'var(--muted)' }}>Deze kast is leeg en wordt verwijderd.</div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                    <button type="button" onClick={() => setDelId(null)} className="tap" style={{ flex: 1, padding: '11px', borderRadius: 11, border: 'none', cursor: 'pointer', background: 'var(--fill)', color: 'var(--muted)', fontFamily: 'inherit', fontSize: 15, fontWeight: 590 }}>Annuleer</button>
+                    <button type="button" onClick={() => remove(c)} disabled={busy} className="tap" style={{ flex: 1.4, padding: '11px', borderRadius: 11, border: 'none', cursor: 'pointer', background: 'var(--red)', color: '#fff', fontFamily: 'inherit', fontSize: 15, fontWeight: 600, opacity: busy ? 0.6 : 1 }}>{busy ? 'Bezig…' : 'Verwijder kast'}</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {adding ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 10px 8px 16px', minHeight: 50, borderTop: cabs.length ? '0.5px solid var(--sep)' : 'none' }}>
+            <input autoFocus value={newName} onChange={e => setNewName(e.target.value)} placeholder="Naam van de nieuwe kast" onKeyDown={e => { if (e.key === 'Enter') add(); if (e.key === 'Escape') setAdding(false); }} style={input} />
+            {iconBtn('Toevoegen', add, !newName.trim(), '✓', 'var(--brand)')}
+            {iconBtn('Annuleer', () => { setAdding(false); setNewName(''); }, false, '✕')}
+          </div>
+        ) : (
+          <button type="button" onClick={() => { setAdding(true); setErr(''); setEditId(null); setDelId(null); }} className="tap" style={{ width: '100%', padding: '13px 16px', border: 'none', borderTop: cabs.length ? '0.5px solid var(--sep)' : 'none', background: 'none', cursor: 'pointer', fontFamily: 'inherit', fontSize: 15, fontWeight: 590, color: 'var(--brand)', textAlign: 'left' }}>+ Wijnkast toevoegen</button>
+        )}
+      </div>
+      {err && <div style={{ fontSize: 12.5, color: 'var(--red)', padding: '8px 8px 0', fontWeight: 500 }}>{err}</div>}
+      <div style={{ fontSize: 12.5, color: 'var(--faint)', padding: '8px 8px 0', lineHeight: 1.5 }}>Hernoemen past ook alle wijnen aan. Bij verwijderen verplaats je de flessen naar een andere kast.</div>
+    </window.LabeledSection>
+  );
+}
+
 function AccountScreen({ me, onTab, onVivinoAll }) {
   const admin = me && (me.role === 'admin' || me.role === 'superadmin');
   const superadmin = me && me.role === 'superadmin';
@@ -2357,6 +2560,8 @@ function AccountScreen({ me, onTab, onVivinoAll }) {
             </div>
             {msg && <div style={{ fontSize: 12.5, color: msg.c, padding: '8px 8px 0', fontWeight: 500 }}>{msg.t}</div>}
           </window.LabeledSection>
+
+          {window.IS_ADMIN && <CabinetManager />}
 
           {window.IS_ADMIN && (() => {
             const openVivino = window.WINES.filter(w => !w.vivinoId).length;

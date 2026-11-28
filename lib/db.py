@@ -195,15 +195,128 @@ def list_cabinets(owner_id: int) -> list:
     return [{"id": r["id"], "name": r["name"]} for r in rows]
 
 
+RESERVED_CABINET = "Niet ingedeeld"
+
+
+def _validate_cabinet_name(name: str, existing: list) -> str:
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("Geef de wijnkast een naam.")
+    if len(name) > 60:
+        raise ValueError("Naam is te lang (maximaal 60 tekens).")
+    if name.lower() == RESERVED_CABINET.lower():
+        raise ValueError(f"'{RESERVED_CABINET}' is een gereserveerde naam.")
+    if name.lower() in {e.lower() for e in existing}:
+        raise ValueError(f"Er bestaat al een wijnkast met de naam '{name}'.")
+    return name
+
+
 def create_cabinets(owner_id: int, names: list) -> list:
+    """Voegt kasten toe achteraan; namen moeten uniek zijn (hoofdletterongevoelig)."""
     now = int(time.time())
+    current = list_cabinets(owner_id)
+    taken = [c["name"] for c in current]
+    clean = []
+    for n in names:
+        v = _validate_cabinet_name(n, taken + clean)
+        clean.append(v)
     with get_db() as conn:
         with conn.cursor() as cur:
-            for i, name in enumerate(names):
+            cur.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM cabinets WHERE owner_id=%s", (owner_id,))
+            start = cur.fetchone()["m"] + 1
+            for i, name in enumerate(clean):
                 cur.execute(
                     "INSERT INTO cabinets (owner_id, name, sort_order, created_at) VALUES (%s,%s,%s,%s)",
-                    (owner_id, name, i, now)
+                    (owner_id, name, start + i, now)
                 )
+        conn.commit()
+    return list_cabinets(owner_id)
+
+
+def _remap_cabinet(cur, owner_id: int, old: str, new):
+    """Zet in alle wijnen van deze eigenaar kast `old` om naar `new` (None = niet ingedeeld).
+    Plaatsingen die daardoor in dezelfde kast komen, worden samengevoegd."""
+    cur.execute("SELECT id, quantity, cabinet, placements FROM wines WHERE owner_id=%s", (owner_id,))
+    for r in cur.fetchall():
+        pl = effective_placements(r["placements"], r["cabinet"], r["quantity"])
+        if r["cabinet"] != old and not any(p["cabinet"] == old for p in pl):
+            continue
+        pl2 = clean_placements([
+            {"cabinet": new if p["cabinet"] == old else p["cabinet"], "qty": p["qty"]} for p in pl
+        ])
+        cab = new if r["cabinet"] == old else r["cabinet"]
+        cab = primary_cabinet(pl2, cab)
+        cur.execute(
+            "UPDATE wines SET cabinet=%s, placements=%s::jsonb WHERE id=%s AND owner_id=%s",
+            (cab, json.dumps(pl2), r["id"], owner_id),
+        )
+
+
+def cabinet_usage(owner_id: int, name: str) -> dict:
+    """Hoeveel wijnen/flessen liggen er in deze kast?"""
+    wines = bottles = 0
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT quantity, cabinet, placements FROM wines WHERE owner_id=%s", (owner_id,))
+            for r in cur.fetchall():
+                n = sum(p["qty"] for p in effective_placements(r["placements"], r["cabinet"], r["quantity"]) if p["cabinet"] == name)
+                if n:
+                    wines += 1
+                    bottles += n
+    return {"wines": wines, "bottles": bottles}
+
+
+def rename_cabinet(owner_id: int, cab_id: int, new_name: str) -> list:
+    cabs = list_cabinets(owner_id)
+    cur_cab = next((c for c in cabs if c["id"] == cab_id), None)
+    if not cur_cab:
+        raise LookupError("Wijnkast niet gevonden.")
+    new_name = _validate_cabinet_name(new_name, [c["name"] for c in cabs if c["id"] != cab_id])
+    if new_name != cur_cab["name"]:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE cabinets SET name=%s WHERE id=%s AND owner_id=%s", (new_name, cab_id, owner_id))
+                _remap_cabinet(cur, owner_id, cur_cab["name"], new_name)
+            conn.commit()
+    return list_cabinets(owner_id)
+
+
+def reorder_cabinets(owner_id: int, ids: list) -> list:
+    own = {c["id"] for c in list_cabinets(owner_id)}
+    ids = [int(i) for i in ids]
+    if set(ids) != own or len(ids) != len(own):
+        raise ValueError("Ongeldige volgorde.")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            for i, cid in enumerate(ids):
+                cur.execute("UPDATE cabinets SET sort_order=%s WHERE id=%s AND owner_id=%s", (i, cid, owner_id))
+        conn.commit()
+    return list_cabinets(owner_id)
+
+
+def delete_cabinet(owner_id: int, cab_id: int, move_to=False) -> list:
+    """Verwijdert een kast. Liggen er flessen in, dan is `move_to` verplicht:
+    een kastnaam, of None/'' voor 'niet ingedeeld'. move_to=False betekent: niet opgegeven."""
+    cabs = list_cabinets(owner_id)
+    cab = next((c for c in cabs if c["id"] == cab_id), None)
+    if not cab:
+        raise LookupError("Wijnkast niet gevonden.")
+    usage = cabinet_usage(owner_id, cab["name"])
+    target = None
+    if move_to is not False:
+        target = (move_to or "").strip() or None
+        if target == RESERVED_CABINET:
+            target = None
+        if target is not None and target == cab["name"]:
+            raise ValueError("Kies een andere kast om de flessen naartoe te verplaatsen.")
+        if target is not None and target not in {c["name"] for c in cabs}:
+            raise ValueError("Doelkast bestaat niet.")
+    elif usage["bottles"] > 0:
+        raise PermissionError(usage)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            _remap_cabinet(cur, owner_id, cab["name"], target)
+            cur.execute("DELETE FROM cabinets WHERE id=%s AND owner_id=%s", (cab_id, owner_id))
         conn.commit()
     return list_cabinets(owner_id)
 
