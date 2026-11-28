@@ -1866,7 +1866,7 @@ function iconBottle() {
 function listThumb(wine) {
   return `
     <div class="list-thumb">
-      <img class="list-thumb-img" src="${wineThumbUrl(wine)}" alt=""
+      <img class="list-thumb-img" src="${wineThumbUrl(wine)}" alt="" loading="lazy" decoding="async"
            onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
       <div class="list-thumb-fallback">${iconBottle()}</div>
     </div>
