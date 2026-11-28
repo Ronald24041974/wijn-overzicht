@@ -93,7 +93,16 @@ function isMobile() { return window.innerWidth < 768; }
 function hydrateWine(w) {
   const qty   = num(w.quantity);
   const price = num(w.currentPrice);
-  return { ...w, cabinet: w.cabinet || 'Niet ingedeeld', quantityNow: qty, valueNow: qty * price };
+  // Verdeling over wijnkasten: [{ cabinet, qty }]; één wijn kan in meerdere kasten liggen
+  const placements = Array.isArray(w.placements)
+    ? w.placements.map(p => ({ cabinet: p.cabinet || 'Niet ingedeeld', qty: num(p.qty) })).filter(p => p.qty > 0)
+    : (qty > 0 ? [{ cabinet: w.cabinet || 'Niet ingedeeld', qty }] : []);
+  return { ...w, cabinet: w.cabinet || 'Niet ingedeeld', placements, quantityNow: qty, valueNow: qty * price };
+}
+
+// Per kast: de plaatsingen, of (geen voorraad) de hoofdkast met 0 flessen
+function placementsOf(w) {
+  return w.placements && w.placements.length ? w.placements : [{ cabinet: w.cabinet || 'Niet ingedeeld', qty: 0 }];
 }
 
 async function loadWines() {
@@ -297,7 +306,7 @@ function filteredWines() {
         (!term || hay.includes(term)) &&
         (filters.type    === 'Alle' || w.type    === filters.type) &&
         (filters.country === 'Alle' || w.country === filters.country) &&
-        (filters.cabinet === 'Alle' || w.cabinet === filters.cabinet)
+        (filters.cabinet === 'Alle' || placementsOf(w).some(p => p.cabinet === filters.cabinet))
       );
     })
     .sort((a, b) => {
@@ -314,7 +323,7 @@ function totals(src) {
     bottles:  src.reduce((s, w) => s + w.quantityNow, 0),
     value:    src.reduce((s, w) => s + w.valueNow, 0),
     avgPrice: src.reduce((s, w) => s + num(w.currentPrice), 0) / Math.max(src.length, 1),
-    cabinets: new Set(src.map(w => w.cabinet).filter(c => c && c !== 'Niet ingedeeld')).size,
+    cabinets: new Set(src.flatMap(w => placementsOf(w).map(p => p.cabinet)).filter(c => c && c !== 'Niet ingedeeld')).size,
   };
 }
 
@@ -813,7 +822,13 @@ function editorPanel(wine) {
             ${formField('Soort', 'type', wine.type, false, '', !admin)}
             ${formField('Jaar',  'year', wine.year, false, 'numeric', !admin)}
           </div>
-          ${selectFormField('Wijnkast', 'cabinet', CABINETS, wine.cabinet || 'Niet ingedeeld', !admin)}
+          ${(wine.placements || []).length > 1
+            ? `<label class="form-field">Wijnkasten
+                 <input type="text" value="${esc(wine.placements.map(p => p.cabinet + ' (' + p.qty + ')').join(' · '))}" disabled />
+                 <small>Verdeeld over meerdere kasten — de verdeling wijzig je in de nieuwe app.</small>
+               </label>
+               <input type="hidden" name="cabinet" value="${esc(wine.cabinet || 'Niet ingedeeld')}" />`
+            : selectFormField('Wijnkast', 'cabinet', CABINETS, wine.cabinet || 'Niet ingedeeld', !admin)}
           <div class="form-row">
             ${formField('Druifsoort', 'grape', wine.grape, false, '', !admin)}
             ${formField('Alcohol %', 'alcohol', wine.alcohol, false, 'decimal', !admin)}
@@ -882,16 +897,19 @@ function editorPanel(wine) {
 
 function cabinetsPanel() {
   const named = CABINETS.filter(c => c !== 'Niet ingedeeld');
-  const groups = named.map(name => ({ name, wines: wines.filter(w => (w.cabinet || 'Niet ingedeeld') === name) }));
-  const overig = wines.filter(w => !named.includes(w.cabinet || 'Niet ingedeeld'));
-  if (overig.length) groups.push({ name: 'Niet ingedeeld', wines: overig });
+  // Een wijn in meerdere kasten staat in elke kast, met het aantal van díe kast
+  const items = [];
+  wines.forEach(w => placementsOf(w).forEach(p => items.push({ w, qty: p.qty, cab: named.includes(p.cabinet) ? p.cabinet : 'Niet ingedeeld' })));
+  const groups = named.map(name => ({ name, items: items.filter(i => i.cab === name) }));
+  const overig = items.filter(i => i.cab === 'Niet ingedeeld');
+  if (overig.length) groups.push({ name: 'Niet ingedeeld', items: overig });
 
   return `
     <section class="cabinets-panel">
       <div class="cabinets-grid">
         ${groups.map(g => {
-          const totalBottles = g.wines.reduce((s, w) => s + w.quantityNow, 0);
-          const totalValue   = g.wines.reduce((s, w) => s + w.valueNow,   0);
+          const totalBottles = g.items.reduce((s, i) => s + i.qty, 0);
+          const totalValue   = g.items.reduce((s, i) => s + i.qty * num(i.w.currentPrice), 0);
           return `
             <div class="cabinet-card">
               <div class="cabinet-card-header">
@@ -899,7 +917,7 @@ function cabinetsPanel() {
                 <span class="cabinet-card-meta">${number(totalBottles)} fl &nbsp;·&nbsp; ${euro(totalValue)}</span>
               </div>
               <div class="cabinet-wine-list">
-                ${g.wines.map(w => `
+                ${g.items.map(({ w, qty }) => `
                   <button class="cabinet-wine-row" data-select="${w.id}">
                     <div class="cabinet-wine-thumb">
                       <img src="${wineThumbUrl(w)}" alt="" loading="lazy"
@@ -909,7 +927,7 @@ function cabinetsPanel() {
                       <strong>${esc(w.name)}</strong>
                       <small>${esc(w.type || '')}${w.year ? ' · ' + w.year : ''}</small>
                     </span>
-                    <span class="cabinet-wine-qty${w.quantityNow === 0 ? ' out' : ''}">${w.quantityNow}</span>
+                    <span class="cabinet-wine-qty${qty === 0 ? ' out' : ''}">${qty}</span>
                   </button>
                 `).join('')}
               </div>
@@ -1665,7 +1683,11 @@ function analyticsCharts() {
   return `
     <div class="chart-grid">
       ${barChart('Flessen per soort',   groupSum(wines, 'type',    w => w.quantityNow), false)}
-      ${barChart('Flessen per wijnkast',groupSum(wines, 'cabinet', w => w.quantityNow), false)}
+      ${barChart('Flessen per wijnkast', (() => {
+        const m = new Map();
+        wines.forEach(w => placementsOf(w).forEach(p => m.set(p.cabinet, (m.get(p.cabinet) || 0) + p.qty)));
+        return [...m.entries()].sort((a, b) => b[1] - a[1]);
+      })(), false)}
       ${barChart('Waarde per land',     groupSum(wines, 'country', w => w.valueNow).slice(0, 7), true)}
       ${donutChart(groupSum(wines, 'type', w => w.valueNow))}
     </div>

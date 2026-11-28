@@ -133,6 +133,20 @@ gebruiker heeft een eigen, geïsoleerde kelder.
   superadmin een checkbox "Deel mijn eigen kelder" aanvinken → zet `users.owner_id` op de
   aanmakende superadmin. `resolve_owner_id()` geeft dan de kelder van de **gekoppelde** gebruiker
   terug i.p.v. een eigen lege kelder. Alleen relevant voor rol `readonly`.
+- **Eén wijn in meerdere kasten** (feature `feature/meerdere-kasten`) — kolom `wines.placements`
+  (JSONB, `[{"cabinet": "Wijnkast 1" | null, "qty": 2}, …]`, `null` = niet ingedeeld). `quantity` blijft
+  het **totaal** (= som van de plaatsingen) en `cabinet` blijft bestaan als *hoofdkast* (kast met de
+  meeste flessen) zodat oudere code en queries blijven werken. Oudere wijnen hebben geen `placements`:
+  `effective_placements()` in `lib/db.py` leidt die af uit `cabinet` + `quantity` — geen datamigratie.
+  API: `serialize_wine` geeft `placements`; POST/PATCH accepteren `placements` (dan bepaalt de som het
+  totaal). Stuurt een client alleen `quantity` (klassieke app, stepper), dan blijft de verdeling staan:
+  erbij → eerste kast, eraf → uit de kast met de meeste flessen (`reconcile_placements`). Een losse
+  `cabinet`-wijziging van een oude client verplaatst alleen een wijn die in één kast ligt.
+  Redesign: `PlacementsEditor` in het bewerkscherm (rij per kast: keuzewiel + stepper, "+ Andere kast
+  toevoegen"), `StockCard` toont bij >1 kast een stepper per kast, Wijnkasten-scherm en Analyse tellen
+  per kast (`placementsOf(w)`, `kastShort/kastLong` in `kelder.html`). Klassieke app toont de verdeling
+  (kastenpaneel, grafiek, filter) maar laat de verdeling alleen lezen — bewerken in de redesign.
+  `AddChoice` (enkele kastkeuze) wordt in het formulier niet meer gebruikt.
 - **Cascade bij verwijderen** — `delete_user()` in `lib/db.py` ruimt bij het verwijderen van een
   gebruiker ook diens `wines`/`cabinets` op (anders `ForeignKeyViolation`), en zet `owner_id=NULL`
   bij lezers die die kelder deelden (zij vallen terug op hun eigen lege kelder). **Verwijderen van

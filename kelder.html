@@ -122,6 +122,32 @@ const fmtEur = (n) => '€' + Number(n || 0).toLocaleString('nl-NL', { minimumFr
 // Wordt na het laden gevuld met echte wijnen uit de database
 window.WINES = [];
 
+// Plaatsingen uit de API; ontbreken ze (oudere server), val dan terug op de ene kast
+function adaptPlacements(r) {
+  if (Array.isArray(r.placements)) {
+    return r.placements.map(p => ({ kast: p.cabinet || 'Niet ingedeeld', aantal: Number(p.qty) || 0 })).filter(p => p.aantal > 0);
+  }
+  const q = r.quantity || 0;
+  return q > 0 ? [{ kast: r.cabinet || 'Niet ingedeeld', aantal: q }] : [];
+}
+// Korte kastaanduiding voor lijsten: "Kast 1" of "Kast 1 · Kast 2"
+function kastShort(w) {
+  const short = (k) => k === 'Niet ingedeeld' ? k : k.replace('Wijnkast', 'Kast');
+  const names = (w.plaatsingen || []).map(p => p.kast);
+  if (names.length > 1) return names.map(short).join(' · ');
+  return short(names[0] || w.kast);
+}
+// Uitgebreid voor het detailscherm: "Wijnkast 1 (2) · Wijnkast 2 (1)"
+function kastLong(w) {
+  const pl = w.plaatsingen || [];
+  if (pl.length > 1) return pl.map(p => p.kast + ' (' + p.aantal + ')').join(' · ');
+  return (pl[0] && pl[0].kast) || w.kast;
+}
+// Elke wijn per kast: [{ kast, aantal }]; wijnen zonder voorraad tellen met 0 flessen mee in hun hoofdkast
+function placementsOf(w) {
+  return (w.plaatsingen && w.plaatsingen.length) ? w.plaatsingen : [{ kast: w.kast, aantal: 0 }];
+}
+
 // ── DB-record → vorm die de schermen verwachten ─────────────────────────────
 function adaptWine(r) {
   return {
@@ -140,6 +166,8 @@ function adaptWine(r) {
     prijs: (r.currentPrice != null) ? Number(r.currentPrice) : 0,
     inkoop: (r.purchasePrice != null) ? Number(r.purchasePrice) : 0,
     kast: r.cabinet || 'Niet ingedeeld',
+    // Verdeling over wijnkasten: [{ kast, aantal }]; de som is altijd w.aantal
+    plaatsingen: adaptPlacements(r),
     notitie: r.note || '',
     producent: r.producer || '',
     updatedAt: r.updatedAt || null,
@@ -228,7 +256,7 @@ async function deleteWineApi(rowNumber) {
 window.IS_ADMIN = false;
 window.IS_SUPERADMIN = false;
 window.VIEW_OWNER = null;
-Object.assign(window, { TYPE, fmtEur, hostOf, adaptWine, loadWines, loadCabinets, createCabinets, cabinetOrder, switchOwner, patchWine, addWineApi, deleteWineApi, fetchJSON });
+Object.assign(window, { TYPE, fmtEur, hostOf, adaptWine, kastShort, kastLong, placementsOf, loadWines, loadCabinets, createCabinets, cabinetOrder, switchOwner, patchWine, addWineApi, deleteWineApi, fetchJSON });
   </script>
 
   <!-- ───────────────────────── icons ───────────────────────── -->
@@ -412,7 +440,7 @@ function WineCard({ w, onClick }) {
           {/* Kastnaam mag op een smal scherm afkappen; de Vivino-score rechts ervan blijft altijd zichtbaar */}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--muted)', fontWeight: 450, whiteSpace: 'nowrap', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
             <window.TabCellar size={12} style={{ color: 'var(--faint)', flexShrink: 0 }} />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{w.kast === 'Niet ingedeeld' ? 'Niet ingedeeld' : w.kast.replace('Wijnkast', 'Kast')}</span>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{window.kastShort(w)}</span>
           </span>
           {w.vivino > 0 && (
             <React.Fragment>
@@ -616,18 +644,35 @@ const { useState: useSt } = React;
 function StockCard({ w, onSuppliers }) {
   const admin = window.IS_ADMIN;
   const [n, setN] = useSt(w.aantal);
+  // Verdeling per kast (alleen zichtbaar/bewerkbaar zodra de wijn in meerdere kasten ligt)
+  const [pl, setPl] = useSt(() => (w.plaatsingen || []).map(p => ({ ...p })));
+  const multi = pl.length > 1;
   const timer = React.useRef(null);
+  const sig = w.aantal + '|' + (w.plaatsingen || []).map(p => p.kast + ':' + p.aantal).join(',');
+  React.useEffect(() => { setN(w.aantal); setPl((w.plaatsingen || []).map(p => ({ ...p }))); }, [sig]);
   const out = n === 0;
 
-  const commit = (val) => {
+  const commit = (val, plNext) => {
     clearTimeout(timer.current);
     timer.current = setTimeout(() => {
-      window.patchWine({ rowNumber: w.rowNumber, quantity: val })
-        .then(() => { w.aantal = val; if (window.__refresh) window.__refresh(); })
-        .catch((e) => { setN(w.aantal); alert(e.message); });
+      const payload = plNext
+        ? { rowNumber: w.rowNumber, placements: plNext.filter(p => p.aantal > 0).map(p => ({ cabinet: p.kast === 'Niet ingedeeld' ? '' : p.kast, qty: p.aantal })) }
+        : { rowNumber: w.rowNumber, quantity: val };
+      window.patchWine(payload)
+        .then(() => {
+          w.aantal = val;
+          if (plNext) w.plaatsingen = plNext.filter(p => p.aantal > 0).map(p => ({ ...p }));
+          if (window.__refresh) window.__refresh();
+        })
+        .catch((e) => { setN(w.aantal); setPl((w.plaatsingen || []).map(p => ({ ...p }))); alert(e.message); });
     }, 600);
   };
   const change = (val) => { const v = Math.max(0, val); setN(v); commit(v); };
+  const changeAt = (i, delta) => {
+    const next = pl.map((p, j) => j === i ? { ...p, aantal: Math.max(0, p.aantal + delta) } : p);
+    const total = next.reduce((a, p) => a + p.aantal, 0);
+    setPl(next); setN(total); commit(total, next);
+  };
 
   const stepBtn = (icon, on, primary) => (
     <button onClick={on} className="tap" style={{
@@ -643,7 +688,7 @@ function StockCard({ w, onSuppliers }) {
       <div style={{ background: 'var(--surface)', borderRadius: 16, padding: 18, boxShadow: 'var(--shadow), var(--hair)' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span style={{ fontSize: 12, fontWeight: 800, letterSpacing: 0.4, textTransform: 'uppercase', color: 'var(--faint)' }}>Voorraad</span>
-          {admin ? (
+          {admin && !multi ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
               {stepBtn(<window.IcMinus size={17} />, () => change(n - 1))}
               <span style={{ fontSize: 27, fontWeight: 680, color: out ? 'var(--red)' : 'var(--ink)', minWidth: 28, textAlign: 'center', letterSpacing: -1 }}>{n}</span>
@@ -653,6 +698,26 @@ function StockCard({ w, onSuppliers }) {
             <span style={{ fontSize: 27, fontWeight: 680, color: out ? 'var(--red)' : 'var(--ink)', minWidth: 28, textAlign: 'center', letterSpacing: -1 }}>{out ? 'Op' : n}</span>
           )}
         </div>
+
+        {multi && (
+          <div style={{ marginTop: 14, paddingTop: 4, borderTop: '0.5px solid var(--sep)' }}>
+            {pl.map((p, i) => (
+              <div key={p.kast} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 0', borderTop: i ? '0.5px solid var(--sep)' : 'none' }}>
+                <window.TabCellar size={15} style={{ color: 'var(--faint)', flexShrink: 0 }} />
+                <span style={{ flex: 1, minWidth: 0, fontSize: 15, color: 'var(--ink)', fontWeight: 520, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.kast}</span>
+                {admin ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                    {stepBtn(<window.IcMinus size={15} />, () => changeAt(i, -1))}
+                    <span style={{ fontSize: 19, fontWeight: 660, minWidth: 22, textAlign: 'center', color: p.aantal ? 'var(--ink)' : 'var(--faint)' }}>{p.aantal}</span>
+                    {stepBtn(<window.IcPlus size={15} />, () => changeAt(i, 1), true)}
+                  </div>
+                ) : (
+                  <span style={{ fontSize: 19, fontWeight: 660, color: 'var(--ink)' }}>{p.aantal}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
 
         {!out && (
           <div style={{ display: 'flex', marginTop: 16, paddingTop: 16, borderTop: '0.5px solid var(--sep)' }}>
@@ -941,7 +1006,7 @@ function DetailScreen({ w, onBack, onEdit, onDeleted, onVivino, onPairing, onSup
           <window.GroupSection title="Wijngegevens" rows={[
             ['Soort', w.soort], ['Producent', w.producent || '—'], ['Jaar', w.jaar || '—'], ['Druifsoort', w.druif || '—'],
             ['Land', w.land || '—'], ['Regio', w.regio || '—'],
-            ['Alcohol', w.alcohol ? w.alcohol.toLocaleString('nl-NL', { maximumFractionDigits: 1 }) + ' %' : '—'], ['Wijnkast', w.kast],
+            ['Alcohol', w.alcohol ? w.alcohol.toLocaleString('nl-NL', { maximumFractionDigits: 1 }) + ' %' : '—'], [(w.plaatsingen || []).length > 1 ? 'Wijnkasten' : 'Wijnkast', window.kastLong(w)],
           ]} />
           <window.GroupSection title="Waardering & prijs" rows={[
             ['Vivino', w.vivino ? Number(w.vivino).toFixed(1) + (w.vivinoCount ? ' · ' + w.vivinoCount.toLocaleString('nl-NL') + ' beoordelingen' : '') : '—'],
@@ -1559,7 +1624,9 @@ function AddGroup({ title, rows, defaultOpen = true }) {
 function wineToForm(w) {
   return {
     naam: w.naam || '', soort: w.soort || 'Rood', aantal: w.aantal || 0, jaar: w.jaar || '',
-    kast: w.kast || 'Niet ingedeeld', druif: w.druif || '', land: w.land || '', regio: w.regio || '',
+    kast: w.kast || 'Niet ingedeeld',
+    plaatsingen: (w.plaatsingen && w.plaatsingen.length) ? w.plaatsingen.map(p => ({ ...p })) : [{ kast: w.kast || 'Niet ingedeeld', aantal: 0 }],
+    druif: w.druif || '', land: w.land || '', regio: w.regio || '',
     vivino: w.vivino || '', mijn: w.mijn || '', prijs: w.prijs || '', inkoop: w.inkoop || '', notitie: w.notitie || '',
     producent: w.producent || '', alcohol: (w.alcohol != null) ? w.alcohol : '',
   };
@@ -1567,8 +1634,10 @@ function wineToForm(w) {
 function formToPayload(f, rowNumber) {
   const p = {
     name: f.naam, type: f.soort, grape: f.druif, country: f.land, region: f.regio,
-    year: f.jaar, quantity: f.aantal, vivino: f.vivino, score: f.mijn,
+    year: f.jaar, quantity: (f.plaatsingen || []).reduce((a, x) => a + (+x.aantal || 0), 0), vivino: f.vivino, score: f.mijn,
     currentPrice: f.prijs, cabinet: f.kast, note: f.notitie,
+    // verdeling over kasten; het totaal (quantity) is de som ervan
+    placements: (f.plaatsingen || []).filter(x => (+x.aantal || 0) > 0).map(x => ({ cabinet: x.kast === 'Niet ingedeeld' ? '' : x.kast, qty: +x.aantal })),
     producer: f.producent || '', alcohol: f.alcohol,
     purchasePrice: f.inkoop,
   };
@@ -1642,9 +1711,59 @@ function PhotoEditor({ w }) {
   );
 }
 
+// Aantal flessen per wijnkast: één rij per kast; "Andere kast" om dezelfde wijn over meer kasten te verdelen
+function PlacementsEditor({ value, onChange }) {
+  const rows = value || [];
+  const names = Array.from(new Set([...(window.CABINETS || []).map(c => c.name), 'Niet ingedeeld', ...rows.map(r => r.kast)].filter(Boolean)));
+  const used = new Set(rows.map(r => r.kast));
+  const free = names.filter(n => !used.has(n));
+  const total = rows.reduce((a, r) => a + (+r.aantal || 0), 0);
+  const setRow = (i, patch) => onChange(rows.map((r, j) => j === i ? { ...r, ...patch } : r));
+  const step = (i, d) => setRow(i, { aantal: Math.max(0, (+rows[i].aantal || 0) + d) });
+  const pick = (i, kast) => {
+    // Kast kiezen die al een andere rij heeft: voeg de aantallen samen
+    const other = rows.findIndex((r, j) => j !== i && r.kast === kast);
+    if (other >= 0) {
+      const merged = rows.map((r, j) => j === other ? { ...r, aantal: (+r.aantal || 0) + (+rows[i].aantal || 0) } : r).filter((r, j) => j !== i);
+      onChange(merged);
+    } else setRow(i, { kast });
+  };
+  const stepBtn = (icon, on, primary) => (
+    <button type="button" onClick={on} className="tap" style={{ width: 34, height: 34, borderRadius: 999, border: 'none', cursor: 'pointer', background: primary ? 'var(--brand)' : 'var(--fill)', color: primary ? '#fff' : 'var(--muted)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{icon}</button>
+  );
+  return (
+    <div style={{ marginTop: 22 }}>
+      <AddLabel>Aantal flessen &amp; wijnkast</AddLabel>
+      <div className="add-group">
+        {rows.map((r, i) => (
+          <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px', borderTop: i ? '0.5px solid var(--sep)' : 'none' }}>
+            <label style={{ flex: 1, minWidth: 0, position: 'relative', display: 'flex', alignItems: 'center', cursor: 'pointer' }}>
+              <select value={r.kast} onChange={e => pick(i, e.target.value)}
+                style={{ appearance: 'none', WebkitAppearance: 'none', border: 'none', background: 'none', outline: 'none', cursor: 'pointer', width: '100%', fontSize: 15, fontWeight: 590, color: 'var(--brand)', fontFamily: 'inherit', padding: '4px 22px 4px 0', textOverflow: 'ellipsis' }}>
+                {names.filter(n => n === r.kast || !used.has(n)).map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
+              <window.IcChevDown size={15} style={{ position: 'absolute', right: 2, color: 'var(--faint)', pointerEvents: 'none' }} />
+            </label>
+            {stepBtn(<window.IcMinus size={16} />, () => step(i, -1))}
+            <span style={{ fontSize: 20, fontWeight: 680, color: 'var(--ink)', minWidth: 22, textAlign: 'center', letterSpacing: -0.5 }}>{r.aantal}</span>
+            {stepBtn(<window.IcPlus size={16} />, () => step(i, 1), true)}
+            {rows.length > 1 && (
+              <button type="button" onClick={() => onChange(rows.filter((_, j) => j !== i))} aria-label="Kast verwijderen" className="tap" style={{ width: 28, height: 34, border: 'none', background: 'none', cursor: 'pointer', color: 'var(--faint)', fontSize: 20, lineHeight: 1, flexShrink: 0 }}>×</button>
+            )}
+          </div>
+        ))}
+        {free.length > 0 && (
+          <button type="button" onClick={() => onChange([...rows, { kast: free[0], aantal: 1 }])} className="tap" style={{ width: '100%', padding: '12px 16px', border: 'none', borderTop: rows.length ? '0.5px solid var(--sep)' : 'none', background: 'none', cursor: 'pointer', fontFamily: 'inherit', fontSize: 15, fontWeight: 590, color: 'var(--brand)', textAlign: 'left' }}>+ Andere kast toevoegen</button>
+        )}
+      </div>
+      <div style={{ padding: '8px 6px 0', fontSize: 13, color: 'var(--muted)' }}>Totaal {total} {total === 1 ? 'fles' : 'flessen'}{rows.length > 1 ? ' in ' + rows.length + ' kasten' : ''}</div>
+    </div>
+  );
+}
+
 function AddScreen({ onClose, editWine }) {
   const isEdit = !!editWine;
-  const [f, setF] = useAddState(isEdit ? wineToForm(editWine) : { naam: '', soort: 'Rood', aantal: 1, jaar: '', kast: (window.CABINETS[0] && window.CABINETS[0].name) || '', druif: '', land: '', regio: '', vivino: '', mijn: '', prijs: '', notitie: '', producent: '', alcohol: '', inkoop: '' });
+  const [f, setF] = useAddState(isEdit ? wineToForm(editWine) : { naam: '', soort: 'Rood', aantal: 1, jaar: '', kast: (window.CABINETS[0] && window.CABINETS[0].name) || '', plaatsingen: [{ kast: (window.CABINETS[0] && window.CABINETS[0].name) || 'Niet ingedeeld', aantal: 1 }], druif: '', land: '', regio: '', vivino: '', mijn: '', prijs: '', notitie: '', producent: '', alcohol: '', inkoop: '' });
   const [saving, setSaving] = useAddState(false);
   const [err, setErr] = useAddState('');
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
@@ -1698,17 +1817,9 @@ function AddScreen({ onClose, editWine }) {
             </div>
           </div>
 
-          <div style={{ marginTop: 22 }}>
-            <AddLabel>Aantal flessen</AddLabel>
-            <div className="add-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 16px' }}>
-              <span style={{ fontSize: 15, color: 'var(--muted)' }}>In voorraad</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-                <button onClick={() => set('aantal', Math.max(0, (+f.aantal || 0) - 1))} className="tap" style={{ width: 34, height: 34, borderRadius: 999, border: 'none', cursor: 'pointer', background: 'var(--fill)', color: 'var(--muted)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><window.IcMinus size={16} /></button>
-                <span style={{ fontSize: 22, fontWeight: 680, color: 'var(--ink)', minWidth: 24, textAlign: 'center', letterSpacing: -0.5 }}>{f.aantal}</span>
-                <button onClick={() => set('aantal', (+f.aantal || 0) + 1)} className="tap" style={{ width: 34, height: 34, borderRadius: 999, border: 'none', cursor: 'pointer', background: 'var(--brand)', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><window.IcPlus size={16} /></button>
-              </div>
-            </div>
-          </div>
+          <PlacementsEditor
+            value={f.plaatsingen}
+            onChange={v => setF(p => ({ ...p, plaatsingen: v, kast: (v.slice().sort((a, b) => b.aantal - a.aantal)[0] || {}).kast || p.kast }))} />
 
           {isEdit && <PhotoEditor w={editWine} />}
 
@@ -1719,8 +1830,6 @@ function AddScreen({ onClose, editWine }) {
             <AddField key="land" label="Land" value={f.land} onChange={v => set('land', v)} placeholder="Italië" />,
             <AddField key="regio" label="Regio" value={f.regio} onChange={v => set('regio', v)} placeholder="Piëmont" />,
             <AddField key="alcohol" label="Alcohol" value={f.alcohol} onChange={v => set('alcohol', v)} placeholder="13.5" type="number" suffix="%" />,
-            <AddChoice key="kast" label="Wijnkast" value={f.kast} onChange={v => set('kast', v)}
-              options={Array.from(new Set([...(window.CABINETS || []).map(c => c.name), 'Niet ingedeeld', f.kast].filter(Boolean)))} />,
           ]} />
 
           <AddGroup title="Waardering & prijs" rows={[
@@ -1759,10 +1868,10 @@ window.AddScreen = AddScreen;
   <script type="text/babel">
 const { useState: useKastState } = React;
 
-function CabinetCard({ k, wines, onOpen, idx }) {
+function CabinetCard({ k, items, onOpen, idx }) {
   const [open, setOpen] = useKastState(false); // alle kasten standaard ingeklapt
-  const count = wines.reduce((a, w) => a + w.aantal, 0);
-  const waarde = wines.reduce((a, w) => a + w.aantal * w.prijs, 0);
+  const count = items.reduce((a, it) => a + it.aantal, 0);
+  const waarde = items.reduce((a, it) => a + it.aantal * it.w.prijs, 0);
   return (
     <div style={{ marginTop: idx ? 14 : 0, background: 'var(--surface)', borderRadius: 18, boxShadow: 'var(--shadow), var(--hair)', overflow: 'hidden' }}>
       <button onClick={() => setOpen(o => !o)} className="tap" style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 12, padding: '14px 16px', border: 'none', background: 'none', cursor: 'pointer', fontFamily: 'inherit' }}>
@@ -1773,10 +1882,10 @@ function CabinetCard({ k, wines, onOpen, idx }) {
           <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--ink)', letterSpacing: -0.2 }}>{k}</div>
           <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 1 }}>{count} {count === 1 ? 'fles' : 'flessen'} · {window.fmtEur(waarde)}</div>
         </div>
-        <span style={{ fontSize: 12.5, fontWeight: 590, color: 'var(--faint)' }}>{wines.length} {wines.length === 1 ? 'soort' : 'soorten'}</span>
+        <span style={{ fontSize: 12.5, fontWeight: 590, color: 'var(--faint)' }}>{items.length} {items.length === 1 ? 'soort' : 'soorten'}</span>
         <window.IcChevDown size={16} style={{ color: 'var(--faint)', flexShrink: 0, transform: open ? 'none' : 'rotate(-90deg)', transition: 'transform .2s' }} />
       </button>
-      {open && wines.map(w => (
+      {open && items.map(({ w, aantal }) => (
         <button key={w.id} onClick={() => onOpen(w.id)} className="tap" style={{
           width: '100%', display: 'flex', alignItems: 'center', gap: 12, padding: '9px 16px', border: 'none',
           borderTop: '0.5px solid var(--sep)', background: 'none', cursor: 'pointer', fontFamily: 'inherit',
@@ -1790,7 +1899,7 @@ function CabinetCard({ k, wines, onOpen, idx }) {
               <window.IcGrape size={12} style={{ color: (window.TYPE[w.soort] || window.TYPE.Rood).dot, flexShrink: 0 }} /> {w.soort}{w.jaar ? ' · ' + w.jaar : ''}
             </div>
           </div>
-          <window.StockBadge n={w.aantal} />
+          <window.StockBadge n={aantal} />
           <window.IcChevR size={15} style={{ color: 'var(--faint)', flexShrink: 0 }} />
         </button>
       ))}
@@ -1801,9 +1910,14 @@ function CabinetCard({ k, wines, onOpen, idx }) {
 function KastenScreen({ onOpen, onTab }) {
   const names = window.cabinetOrder();
   const known = new Set(names);
-  const groups = names.map(k => ({ k, wines: window.WINES.filter(w => w.kast === k) }));
-  const overig = window.WINES.filter(w => !known.has(w.kast));
-  if (overig.length) groups.push({ k: 'Niet ingedeeld', wines: overig });
+  // Een wijn die over meerdere kasten ligt, staat in elke betreffende kast met het aantal van díe kast
+  const perKast = {};
+  window.WINES.forEach(w => window.placementsOf(w).forEach(p => {
+    const k = known.has(p.kast) ? p.kast : 'Niet ingedeeld';
+    (perKast[k] = perKast[k] || []).push({ w, aantal: p.aantal });
+  }));
+  const groups = names.map(k => ({ k, items: perKast[k] || [] }));
+  if ((perKast['Niet ingedeeld'] || []).length) groups.push({ k: 'Niet ingedeeld', items: perKast['Niet ingedeeld'] });
   const totaal = window.WINES.reduce((a, w) => a + w.aantal, 0);
 
   return (
@@ -1818,7 +1932,7 @@ function KastenScreen({ onOpen, onTab }) {
         </div>
 
         <div style={{ padding: '22px 16px 0' }}>
-          {groups.map((g, i) => <CabinetCard key={g.k} k={g.k} wines={g.wines} onOpen={onOpen} idx={i} />)}
+          {groups.map((g, i) => <CabinetCard key={g.k} k={g.k} items={g.items} onOpen={onOpen} idx={i} />)}
           {groups.length === 0 && (
             <div style={{ textAlign: 'center', color: 'var(--faint)', fontSize: 15, padding: '40px 0' }}>Nog geen wijnen in een kast.</div>
           )}
@@ -1937,7 +2051,7 @@ function AnalyseScreen({ onTab }) {
   const land = Object.entries(landMap).map(([label, value]) => ({ label, value, flag: flagOf(label) })).sort((a, b) => b.value - a.value).slice(0, 7);
 
   const kastMap = {}, kastValMap = {};
-  W.forEach(w => { if (w.aantal) { kastMap[w.kast] = (kastMap[w.kast] || 0) + w.aantal; kastValMap[w.kast] = (kastValMap[w.kast] || 0) + w.aantal * w.prijs; } });
+  W.forEach(w => (w.plaatsingen || []).forEach(p => { if (p.aantal) { kastMap[p.kast] = (kastMap[p.kast] || 0) + p.aantal; kastValMap[p.kast] = (kastValMap[p.kast] || 0) + p.aantal * w.prijs; } }));
   const kastOrder = [...window.cabinetOrder(), 'Niet ingedeeld'];
   const kastCombined = kastOrder.filter(k => kastMap[k]).map(k => ({ label: k, count: kastMap[k], val: kastValMap[k] }));
   const maxKastVal = Math.max(1, ...kastCombined.map(k => k.val));
