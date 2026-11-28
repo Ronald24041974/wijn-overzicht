@@ -124,11 +124,12 @@ def get_wine_owner(wine_id) -> int | None:
     return row["owner_id"] if row else None
 
 
-def resolve_owner_id(username: str, role: str, requested_owner=None) -> int:
+def resolve_owner_id(username: str, role: str, requested_owner=None, user=None) -> int:
     """Eigen user-id, tenzij:
     - superadmin een andere owner opvraagt (alleen voor leesdoeleinden), of
     - de gebruiker een 'lezer' is die gekoppeld is aan iemand anders' kelder (owner_id op users)."""
-    user = get_user(username)
+    if user is None:
+        user = get_user(username)
     own_id = user["id"] if user else None
     if role == "superadmin" and requested_owner not in (None, ""):
         try:

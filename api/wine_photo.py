@@ -22,29 +22,39 @@ class handler(BaseHandler):
         if not wine_id:
             self.send_error(400)
             return
-        owner = get_wine_owner(wine_id)
-        own_id = resolve_owner_id(username, role)
-        if owner is None or (owner != own_id and role != "superadmin"):
-            self.send_error(404)
+        try:
+            wine_id_int = int(wine_id)
+        except ValueError:
+            self.send_error(400)
             return
+        # Eén verbinding en één query voor wijn + gebruiker; alleen de kolom die nodig is
+        # (voorheen: drie losse verbindingen en altijd ook de volledige afbeelding ophalen).
+        col = "image_data" if variant == "full" else "COALESCE(thumb_data, image_data)"
         with get_db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT thumb_data, image_data FROM wines WHERE id=%s", (wine_id,))
+                cur.execute(
+                    "SELECT w.owner_id AS wine_owner, " + col + " AS img, "
+                    "u.id AS uid, u.owner_id AS u_owner "
+                    "FROM wines w LEFT JOIN users u ON u.username=%s WHERE w.id=%s",
+                    (username, wine_id_int)
+                )
                 row = cur.fetchone()
         if not row:
             self.send_error(404)
             return
-        if variant == "full":
-            img_bytes = bytes(row["image_data"] or b"")
-        else:
-            img_bytes = bytes(row["thumb_data"] or row["image_data"] or b"")
+        user = {"id": row["uid"], "owner_id": row["u_owner"]} if row["uid"] else None
+        own_id = resolve_owner_id(username, role, user=user) if user else None
+        if row["wine_owner"] is None or (row["wine_owner"] != own_id and role != "superadmin"):
+            self.send_error(404)
+            return
+        img_bytes = bytes(row["img"] or b"")
         if not img_bytes:
             self.send_error(404)
             return
         self.send_response(200)
         self.send_header("Content-Type", "image/png")
         self.send_header("Content-Length", str(len(img_bytes)))
-        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
         self.end_headers()
         self.wfile.write(img_bytes)
 

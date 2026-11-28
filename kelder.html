@@ -380,6 +380,7 @@ function WineThumb({ w, h = 64, label = false, shelf = false, big = false, year 
   }
   return (
     <img src={src} alt={(w && w.naam) || ''} onError={() => setFailedSrc(src)}
+      loading={big ? 'eager' : 'lazy'} decoding="async" fetchPriority={big ? 'high' : 'auto'}
       style={{ height: h, maxWidth: '100%', objectFit: 'contain',
         filter: `drop-shadow(0 ${h * 0.035}px ${h * 0.06}px rgba(40,20,25,0.18))` }} />
   );

@@ -86,6 +86,17 @@ Wijzig je de host/routing, pas dan `middleware.ts` aan (niet `vercel.json`).
   → `vercel`-CLI geeft "Project not found". Onschadelijk; eventueel `npx vercel link` naar
   `wijn-overzicht`.
 
+- **Functie-regio = `fra1` (Frankfurt)**, vastgezet in `vercel.json` (`"regions"`), vlak bij de Neon-database
+  (`eu-central-1`). Zonder dit draaiden de functies in `iad1` (Washington) en kostte elke nieuwe
+  DB-verbinding een oceaan-roundtrip — merkbaar traag, vooral bij de ±60 thumbnails per overzicht.
+  Controle: `curl -sI https://wijn-overzicht-2.vercel.app/api/wine-thumb?id=1 | grep x-vercel-id`
+  moet `…::fra1::…` laten zien. Elke `get_db()` opent een **nieuwe** verbinding; houd het aantal per request laag.
+- **Afbeeldingen:** `api/wine_photo.py` doet één verbinding + één query (wijn, gebruiker en alleen de
+  benodigde kolom) en antwoordt met `Cache-Control: private, max-age=31536000, immutable`. Thumbnails zijn
+  80×120 px (±7 KB). In de redesign laden lijst-thumbnails `lazy` + `decoding="async"`; de hero op de detailpagina
+  direct en met `fetchpriority="high"`. De cache-buster `&v=` is `updatedAt` van de wijn: elke bewerking
+  van een wijn ververst dus ook zijn afbeelding.
+
 > Edge Middleware en de host-rewrite kun je niet lokaal testen met `dev_server.py`
 > (dat is alleen Python-routing). Verifieer die op de Vercel-deploy zelf.
 
