@@ -1,3 +1,4 @@
+import json
 import os
 import psycopg2
 import psycopg2.extras
@@ -162,6 +163,8 @@ def ensure_wines_columns():
             cur.execute("ALTER TABLE wines ADD COLUMN IF NOT EXISTS drink_reason TEXT")
             cur.execute("ALTER TABLE wines ADD COLUMN IF NOT EXISTS pairings JSONB DEFAULT '[]'::jsonb")
             cur.execute("ALTER TABLE wines ADD COLUMN IF NOT EXISTS supplierurl TEXT")
+            # Verdeling over wijnkasten: [{"cabinet": "Wijnkast 1" | null, "qty": 2}, ...]
+            cur.execute("ALTER TABLE wines ADD COLUMN IF NOT EXISTS placements JSONB")
         conn.commit()
 
 
@@ -247,8 +250,66 @@ WINE_COLS = (
     "score,suppliername,suppliercontact,supplieraddress,supplierphone,"
     "supplieremail,suckling,updatedat,producer,alcohol,"
     "vivino_wine_id,vivino_vintage_id,vivino_ratings_count,"
-    "drink_from,drink_to,drink_confirmed,drink_reason,pairings,supplierurl"
+    "drink_from,drink_to,drink_confirmed,drink_reason,pairings,supplierurl,placements"
 )
+
+
+# ── Plaatsingen: één wijn kan over meerdere wijnkasten verdeeld liggen ─────────
+# `quantity` blijft het totaal; `placements` verdeelt dat totaal over kasten
+# (cabinet None = niet ingedeeld). `cabinet` blijft bestaan als "hoofdkast"
+# (kast met de meeste flessen) voor oudere code en zoekopdrachten.
+
+def clean_placements(raw) -> list:
+    """Normaliseert invoer: lege namen -> None, dubbele kasten samenvoegen, qty<=0 weglaten."""
+    merged = {}
+    for p in (raw or []):
+        if not isinstance(p, dict):
+            continue
+        name = (p.get("cabinet") or "").strip() or None
+        if name == "Niet ingedeeld":
+            name = None
+        qty = number_or_none(p.get("qty"), integer=True) or 0
+        if qty > 0:
+            merged[name] = merged.get(name, 0) + qty
+    return [{"cabinet": k, "qty": v} for k, v in merged.items()]
+
+
+def effective_placements(placements, cabinet, quantity) -> list:
+    """Opgeslagen plaatsingen, of (oudere wijnen) alles in de ene `cabinet`."""
+    pl = clean_placements(placements if isinstance(placements, list) else [])
+    if pl:
+        return pl
+    qty = quantity or 0
+    return [{"cabinet": cabinet or None, "qty": qty}] if qty > 0 else []
+
+
+def primary_cabinet(placements: list, fallback=None):
+    if not placements:
+        return fallback
+    best = max(placements, key=lambda p: p["qty"])  # bij gelijk: eerste
+    return best["cabinet"]
+
+
+def reconcile_placements(placements: list, new_qty: int, default_cabinet=None) -> list:
+    """Past een totaalwijziging toe zonder dat de client een verdeling meestuurt:
+    erbij -> eerste plaatsing (of default_cabinet), eraf -> uit de kast met de meeste flessen."""
+    pl = [dict(p) for p in placements]
+    diff = new_qty - sum(p["qty"] for p in pl)
+    if diff > 0:
+        if pl:
+            pl[0]["qty"] += diff
+        else:
+            pl = [{"cabinet": default_cabinet or None, "qty": diff}]
+    elif diff < 0:
+        left = -diff
+        while left > 0 and pl:
+            i = max(range(len(pl)), key=lambda j: pl[j]["qty"])
+            take = min(left, pl[i]["qty"])
+            pl[i]["qty"] -= take
+            left -= take
+            if pl[i]["qty"] <= 0:
+                pl.pop(i)
+    return pl
 
 
 def serialize_wine(row):
@@ -289,6 +350,7 @@ def serialize_wine(row):
         "drinkConfirmed":  bool(r.get("drink_confirmed")),
         "drinkReason":     r.get("drink_reason"),
         "pairings":        r.get("pairings") or [],
+        "placements":      effective_placements(r.get("placements"), r.get("cabinet"), r.get("quantity")),
     }
 
 
@@ -318,6 +380,12 @@ def add_wine(data: dict, owner_id: int) -> dict:
     pp  = number_or_none(data.get("purchasePrice")) or 0
     cp  = number_or_none(data.get("currentPrice")) or 0
     now = int(time.time())
+    if "placements" in data:
+        pl = clean_placements(data.get("placements"))
+        qty = sum(p["qty"] for p in pl)
+    else:
+        pl = reconcile_placements([], qty, data.get("cabinet") or None)
+    cabinet = primary_cabinet(pl, data.get("cabinet") or None)
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -325,8 +393,8 @@ def add_wine(data: dict, owner_id: int) -> dict:
                     vivino,purchaseprice,purchasevalue,currentprice,currentvalue,
                     note,cabinet,score,suppliername,suppliercontact,supplieraddress,
                     supplierphone,supplieremail,suckling,updatedat,owner_id,producer,alcohol,
-                    drink_from,drink_to,drink_confirmed)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    drink_from,drink_to,drink_confirmed,placements)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
                 RETURNING id
             """, (
                 data.get("name") or None,
@@ -342,7 +410,7 @@ def add_wine(data: dict, owner_id: int) -> dict:
                 cp or None,
                 qty * cp if cp else None,
                 data.get("note") or None,
-                data.get("cabinet") or None,
+                cabinet,
                 number_or_none(data.get("score"), integer=True),
                 data.get("supplierName") or None,
                 data.get("supplierContact") or None,
@@ -357,6 +425,7 @@ def add_wine(data: dict, owner_id: int) -> dict:
                 number_or_none(data.get("drinkFrom"), integer=True),
                 number_or_none(data.get("drinkTo"), integer=True),
                 bool(data.get("drinkConfirmed")) if data.get("drinkFrom") or data.get("drinkTo") else False,
+                json.dumps(pl),
             ))
             wine_id = cur.fetchone()["id"]
         conn.commit()
@@ -390,6 +459,24 @@ def update_wine(data: dict, owner_id: int) -> dict:
 
     qty = number_or_none(data.get("quantity"), integer=True) if "quantity" in data else (ex.get("quantity") or 0)
     qty = qty or 0
+
+    # Verdeling over kasten. De client mag `placements` meesturen (dan bepaalt de som het totaal);
+    # anders blijft de bestaande verdeling staan en wordt een totaalwijziging daarop toegepast.
+    ex_cabinet = ex.get("cabinet")
+    ex_pl = effective_placements(ex.get("placements"), ex_cabinet, ex.get("quantity"))
+    if "placements" in data:
+        pl = clean_placements(data.get("placements"))
+        qty = sum(p["qty"] for p in pl)
+    else:
+        pl = reconcile_placements(ex_pl, qty, ex_cabinet)
+        # Oudere clients sturen één `cabinet`: verplaats alleen als er niet over meerdere kasten verdeeld is
+        if "cabinet" in data and len(pl) == 1:
+            new_cab = (data.get("cabinet") or None)
+            if new_cab == "Niet ingedeeld":
+                new_cab = None
+            if new_cab != pl[0]["cabinet"] and new_cab != ex_cabinet:
+                pl[0]["cabinet"] = new_cab
+    cabinet_value = primary_cabinet(pl, (data.get("cabinet") or None) if "cabinet" in data and not pl else ex_cabinet)
     pp  = number_or_none(data.get("purchasePrice")) if "purchasePrice" in data else ex.get("purchaseprice")
     cp  = number_or_none(data.get("currentPrice"))  if "currentPrice"  in data else ex.get("currentprice")
     quantity_only = set(data.keys()) <= {"rowNumber", "quantity"}
@@ -422,7 +509,7 @@ def update_wine(data: dict, owner_id: int) -> dict:
                     note=%s,cabinet=%s,score=%s,suppliername=%s,suppliercontact=%s,
                     supplieraddress=%s,supplierphone=%s,supplieremail=%s,suckling=%s,updatedat=%s,
                     producer=%s,alcohol=%s,drink_from=%s,drink_to=%s,drink_confirmed=%s,drink_reason=%s,
-                    supplierurl=%s
+                    supplierurl=%s,placements=%s::jsonb
                 WHERE id=%s AND owner_id=%s
             """, (
                 _pick("name"),
@@ -438,7 +525,7 @@ def update_wine(data: dict, owner_id: int) -> dict:
                 cp,
                 (qty * cp) if (cp and qty) else None,
                 _pick("note"),
-                _pick("cabinet"),
+                cabinet_value,
                 number_or_none(data.get("score"), integer=True) if "score" in data else ex.get("score"),
                 _pick("supplierName", "suppliername"),
                 _pick("supplierContact", "suppliercontact"),
@@ -454,6 +541,7 @@ def update_wine(data: dict, owner_id: int) -> dict:
                 drink_confirmed,
                 drink_reason,
                 _pick("supplierUrl", "supplierurl"),
+                json.dumps(pl),
                 wine_id,
                 owner_id,
             ))
