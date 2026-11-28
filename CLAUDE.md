@@ -147,6 +147,15 @@ gebruiker heeft een eigen, geïsoleerde kelder.
   per kast (`placementsOf(w)`, `kastShort/kastLong` in `kelder.html`). Klassieke app toont de verdeling
   (kastenpaneel, grafiek, filter) maar laat de verdeling alleen lezen — bewerken in de redesign.
   `AddChoice` (enkele kastkeuze) wordt in het formulier niet meer gebruikt.
+- **Kastbeheer** (feature `feature/kastenbeheer`) — `api/cabinets.py` heeft naast GET/POST nu `PATCH`
+  (`{id, name}` hernoemt, `{order:[ids]}` herordent) en `DELETE ?id=…&moveTo=<kastnaam>` (leeg =
+  niet ingedeeld). Namen zijn uniek per gebruiker (hoofdletterongevoelig, "Niet ingedeeld" gereserveerd).
+  Hernoemen en verwijderen herschrijven `wines.cabinet` én `placements` van die gebruiker
+  (`_remap_cabinet` in `lib/db.py`; plaatsingen die samenvallen worden opgeteld). Verwijderen van een
+  kast met flessen zonder `moveTo` geeft 409 met `usage`. Geen nieuwe Vercel-functie.
+  Redesign: Account → sectie "Wijnkasten" (`CabinetManager`: tik om te hernoemen, ↑/↓, verwijderen met
+  doelkast, toevoegen). Detailpagina: knop "Verplaats flessen" (`MoveBottles` in `StockCard`) verplaatst
+  n flessen van kast A naar B in één opslag (`placements`).
 - **Cascade bij verwijderen** — `delete_user()` in `lib/db.py` ruimt bij het verwijderen van een
   gebruiker ook diens `wines`/`cabinets` op (anders `ForeignKeyViolation`), en zet `owner_id=NULL`
   bij lezers die die kelder deelden (zij vallen terug op hun eigen lege kelder). **Verwijderen van
